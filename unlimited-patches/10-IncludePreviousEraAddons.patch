@@ -1,5 +1,5 @@
---- wowup-electron/src/app/addon-providers/curse-addon-provider.ts
-+++ wowup-electron/src/app/addon-providers/curse-addon-provider.ts
+--- wowup-electron/app/services/addon-providers/curse-addon-provider.ts
++++ wowup-electron/app/services/addon-providers/curse-addon-provider.ts
 @@ -58,42 +58,42 @@
  const GAME_TYPE_LISTS = [
    {

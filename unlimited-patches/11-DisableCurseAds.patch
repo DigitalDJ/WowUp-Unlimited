@@ -1,5 +1,5 @@
---- wowup-electron/src/app/addon-providers/curse-addon-provider.ts
-+++ wowup-electron/src/app/addon-providers/curse-addon-provider.ts
+--- wowup-electron/app/services/addon-providers/curse-addon-provider.ts
++++ wowup-electron/app/services/addon-providers/curse-addon-provider.ts
 @@ -85,13 +85,13 @@
    public readonly forceIgnore = false;
    public readonly allowChannelChange = true;
@@ -12,6 +12,6 @@
    public enabled = true;
  
    public constructor(
-     private _cachingService: CachingService,
-     private _networkService: NetworkService,
-     private _tocService: TocService,
+     private readonly _cachingService: ProviderCache,
+     private readonly _circuitBreaker: HttpCircuitBreaker,
+     private readonly _cf2Client: CurseForgeClient,
