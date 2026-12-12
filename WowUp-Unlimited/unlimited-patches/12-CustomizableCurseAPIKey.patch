@@ -1,0 +1,243 @@
+--- wowup-electron/app/services/network/curseforge-client.ts
++++ wowup-electron/app/services/network/curseforge-client.ts
+@@ -34,7 +34,7 @@
+   public constructor(
+     private readonly _http: HttpClient,
+     /** Also sent with Curse downloads (`CurseAddonProvider.getDownloadAuth`) */
+-    public readonly apiKey: string,
++    public apiKey: string,
+     private readonly _httpTimeoutMs: number,
+   ) {}
+ 
+--- wowup-electron/app/services/addon-providers/addon-provider-registry.ts
++++ wowup-electron/app/services/addon-providers/addon-provider-registry.ts
+@@ -76,6 +76,7 @@
+ export class AddonProviderRegistry implements ProviderLookup {
+   private readonly _providers = new Map<string, AddonProvider>();
+   private readonly _wago: WagoAddonProvider | undefined;
++  private readonly _curse: CurseAddonProvider | undefined;
+ 
+   public constructor(private readonly _deps: AddonProviderRegistryDeps) {
+     const { config, log } = _deps;
+@@ -134,14 +135,15 @@
+     }
+ 
+     if (config.curseforge.enabled) {
+-      providers.push(
+-        new CurseAddonProvider(
+-          providerCache,
+-          breaker("Curse_main", config.curseforge.httpTimeoutMs),
+-          new CurseForgeClient(http, config.curseforge.apiKey, CURSEFORGE_HTTP_TIMEOUT_MS),
+-          config.featuredAddonsCacheTimeSec,
+-        ),
+-      );
++      this._curse = new CurseAddonProvider({
++        cache: providerCache,
++        breaker: breaker("Curse_main", config.curseforge.httpTimeoutMs),
++        client: new CurseForgeClient(http, config.curseforge.apiKey, CURSEFORGE_HTTP_TIMEOUT_MS),
++        cacheTtlSec: config.featuredAddonsCacheTimeSec,
++        getSecret: _deps.getSecret,
++        onSecretChange: _deps.onSecretChange,
++      });
++      providers.push(this._curse);
+     }
+ 
+     providers.push(
+@@ -204,6 +206,7 @@
+   /** Stops the listeners the providers hold (the Wago token, store changes, resume) */
+   public dispose(): void {
+     this._wago?.dispose();
++    this._curse?.dispose();
+   }
+ 
+   /** The providers here, in order, that claim the url or protocol link */
+--- wowup-electron/app/services/addon-providers/curse-addon-provider.ts
++++ wowup-electron/app/services/addon-providers/curse-addon-provider.ts
+@@ -34,7 +34,9 @@
+   ADDON_PROVIDER_CURSEFORGE,
+   NO_LATEST_SEARCH_RESULT_FILES_ERROR,
+   NO_SEARCH_RESULTS_ERROR,
++  PREF_CF2_API_KEY,
+ } from "../../../src/common/constants";
++import { AppConfig } from "../../../src/environments/environment";
+ import { getTocForGameType2, isValidExternalAddonId } from "../../../src/common/addons/addon-rules";
+ import { TocNotFoundError } from "../../../src/common/errors";
+ import { strictFilter } from "../../../src/common/utils/array.utils";
+@@ -42,6 +44,18 @@
+ import { HttpCircuitBreaker } from "../network/circuit-breaker";
+ import { CurseForgeClient } from "../network/curseforge-client";
+ 
++/** What the Curse provider needs from the rest of main */
++export interface CurseAddonProviderDeps {
++  cache: ProviderCache;
++  breaker: HttpCircuitBreaker;
++  client: CurseForgeClient;
++  cacheTtlSec: number;
++  /** Reads the sensitive store, where the options page saves the access key */
++  getSecret: (key: string) => unknown;
++  /** Calls back with the key's new value when the sensitive store changes it; returns the unsubscribe */
++  onSecretChange: (key: string, listener: (value: unknown) => void) => () => void;
++}
++
+ interface ProtocolData {
+   addonId: number;
+   fileId: number;
+@@ -99,6 +113,14 @@
+ ];
+ 
+ export class CurseAddonProvider extends AddonProvider {
++  private readonly _circuitBreaker: HttpCircuitBreaker;
++  private readonly _cachingService: ProviderCache;
++  private readonly _featuredAddonsCacheTtlSec: number;
++  private readonly _unsubscribes: (() => void)[] = [];
++
++  private _cf2Client: CurseForgeClient;
++  private _curseSecret = AppConfig.curseforge.apiKey;
++
+   public readonly name = ADDON_PROVIDER_CURSEFORGE;
+   public readonly forceIgnore = false;
+   public readonly allowChannelChange = true;
+@@ -109,13 +132,32 @@
+   public adRequired = true;
+   public enabled = true;
+ 
+-  public constructor(
+-    private readonly _cachingService: ProviderCache,
+-    private readonly _circuitBreaker: HttpCircuitBreaker,
+-    private readonly _cf2Client: CurseForgeClient,
+-    private readonly _featuredAddonsCacheTtlSec: number,
+-  ) {
++  public constructor(private readonly _deps: CurseAddonProviderDeps) {
+     super();
++
++    this._circuitBreaker = _deps.breaker;
++    this._cachingService = _deps.cache;
++    this._cf2Client = _deps.client;
++    this._featuredAddonsCacheTtlSec = _deps.cacheTtlSec;
++
++    // Watch for the change of the curse secret in the store
++    this._unsubscribes.push(
++      _deps.onSecretChange(PREF_CF2_API_KEY, (token) => {
++        console.log("[curse] curse secret changed");
++        this.setToken(typeof token === "string" ? token : "");
++      }),
++    );
++
++    // Initial load of the curse secret
++    const token = _deps.getSecret(PREF_CF2_API_KEY);
++    this.setToken(typeof token === "string" ? token : "");
++  }
++
++  /** Stops listening for tokens, store changes and resume */
++  public dispose(): void {
++    for (const unsubscribe of this._unsubscribes.splice(0)) {
++      unsubscribe();
++    }
+   }
+ 
+   public override async getAllBatch(installations: WowInstallation[], addonIds: string[]): Promise<GetAllBatchResult> {
+@@ -485,7 +525,7 @@
+   public override getDownloadAuth(): Promise<DownloadAuth | undefined> {
+     return Promise.resolve({
+       headers: {
+-        "X-Api-Key": this._cf2Client.apiKey,
++        "X-Api-Key": this.getToken(),
+       },
+     });
+   }
+@@ -952,4 +992,21 @@
+ 
+     return result?.data?.data ?? [];
+   }
++
++  private isValidToken(token: string) {
++    return typeof token === "string" && token.length >= 60;
++  }
++
++  private setToken(token: string) {
++    if (!this.isValidToken(token)) {
++      token = AppConfig.curseforge.apiKey;
++    }
++    this._curseSecret = token;
++    this._cf2Client.apiKey = token;
++    this._circuitBreaker.close();
++  }
++
++  private getToken(): string {
++    return this.isValidToken(this._curseSecret) ? this._curseSecret : AppConfig.curseforge.apiKey;
++  }
+ }
+--- wowup-electron/src/app/components/options/options-addon-section/options-addon-section.component.html
++++ wowup-electron/src/app/components/options/options-addon-section/options-addon-section.component.html
+@@ -26,12 +26,30 @@
+       </mat-selection-list>
+     </div>
+   </div>
+ 
+   <form #prefForm [formGroup]="preferenceForm">
+     <div class="divider"></div>
++    <div class="setting row align-items-center">
++      <div class="flex-grow-1">
++        <div>
++          {{ "PAGES.OPTIONS.ADDON.CURSE_FORGE_V2.API_KEY_TITLE" | translate }}
++        </div>
++        <small class="text-2">{{ "PAGES.OPTIONS.ADDON.CURSE_FORGE_V2.API_KEY_DESCRIPTION" | translate }}</small>
++      </div>
++      <mat-form-field class="example-full-width" appearance="fill">
++        <mat-label>{{ "PAGES.OPTIONS.ADDON.CURSE_FORGE_V2.API_KEY_TITLE" | translate }}</mat-label>
++        <input matInput formControlName="cfV2ApiKey" type="password" />
++      </mat-form-field>
++    </div>
++    <div class="setting row align-items-center">
++      <button type="button" mat-flat-button color="primary" (click)="insertCurseApiKey()">
++        {{ "PAGES.OPTIONS.ADDON.CURSE_FORGE_V2.INSERT_API_KEY" | translate }}
++      </button>
++    </div>
++    <div class="divider"></div>
+     <div class="setting row align-items-center">
+       <div class="flex-grow-1">
+         <div>
+           {{ "PAGES.OPTIONS.ADDON.GITHUB_PERSONAL_ACCESS_TOKEN.TITLE" | translate }}
+         </div>
+         <small
+--- wowup-electron/src/app/components/options/options-addon-section/options-addon-section.component.ts
++++ wowup-electron/src/app/components/options/options-addon-section/options-addon-section.component.ts
+@@ -19,6 +19,7 @@
+ import { TranslateService } from "@ngx-translate/core";
+ 
+ import {
++  ADDON_PROVIDER_CURSEFORGE,
+   ADDON_PROVIDER_WAGO,
+   PREF_CF2_API_KEY,
+   PREF_GITHUB_PERSONAL_ACCESS_TOKEN,
+@@ -91,6 +92,10 @@
+       .subscribe();
+   }
+ 
++  public insertCurseApiKey = (): void => {
++    this.preferenceForm.get("cfV2ApiKey")?.setValue(AppConfig.curseforge.apiKey);
++  };
++
+   public ngOnInit(): void {
+     this.loadProviderStates();
+     this.loadSensitiveData().catch(console.error);
+@@ -105,6 +110,9 @@
+     for (const option of event.options) {
+       const providerName: AddonProviderType = option.value;
+ 
++      if (option.selected && providerName == ADDON_PROVIDER_CURSEFORGE) {
++        this.insertCurseApiKey();
++      }
+       if (this.isWago && option.selected && providerName === ADDON_PROVIDER_WAGO) {
+         this.onWagoEnable(option);
+       } else {
+--- wowup-electron/src/assets/i18n/en.json
++++ wowup-electron/src/assets/i18n/en.json
+@@ -508,6 +508,7 @@
+         "CURSE_FORGE_V2": {
+           "API_KEY_DESCRIPTION": "If you have requested a CurseForge API key you can input it here to connect to their API.",
+           "API_KEY_TITLE": "CurseForge API Key",
++          "INSERT_API_KEY": "Insert Default CurseForge API Key",
+           "PROVIDER_NOTE": "API Key Required"
+         },
+         "ENABLED_PROVIDERS": {
